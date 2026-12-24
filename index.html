@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#16112a">
+<title>Chroma Guard</title>
+<meta name="claude:search" content="A playable 3D action game prototype in the browser. A young painter swings a giant brush to paint a gray Renaissance courtyard back into color while dodging stone golems and eraser slimes. Hand-painted cartoon look with touch controls on phones and keyboard on computers.">
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#16112a;color:#fff5dc;font:16px/1.4 system-ui,-apple-system,Segoe UI,sans-serif;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none}
+#wrap{position:fixed;inset:0}
+canvas{width:100%;height:100%;display:block;background:#16112a}
+#load{position:fixed;inset:0;display:grid;place-content:center;gap:18px;text-align:center;background:radial-gradient(circle at 50% 40%,#3a2460,#16112a 70%)}
+#load h1{margin:0;font-size:clamp(34px,7vw,56px);line-height:1.05;letter-spacing:.5px;background:linear-gradient(90deg,#ff3868,#ffd833,#26d6e6,#8c5aff);-webkit-background-clip:text;background-clip:text;color:transparent}
+#bar{width:min(70vw,360px);height:14px;border-radius:7px;background:#3d4256;overflow:hidden;margin:0 auto}
+#fill{height:100%;width:0;background:linear-gradient(90deg,#ff3868,#ffd833,#26d6e6);transition:width .2s}
+#msg{font-size:14px;opacity:.8}
+#help{font-size:14px;opacity:.75;max-width:420px;margin:0 auto}
+#fs{position:fixed;bottom:12px;right:12px;z-index:5;border:0;border-radius:22px;min-height:44px;padding:0 18px;background:#16112acc;color:#fff5dc;font:600 14px system-ui,sans-serif;display:none}
+#fs:focus-visible{outline:2px solid #ffd833}
+#found{position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:6;display:none;gap:12px;align-items:center;max-width:92vw;padding:10px 14px;border-radius:14px;background:#16112aee;font-size:14px}
+#found button{border:0;border-radius:18px;min-height:44px;padding:0 16px;background:#ffd833;color:#16112a;font:600 14px system-ui,sans-serif}
+#rotate{position:fixed;inset:0;z-index:9;display:none;place-content:center;text-align:center;gap:12px;background:#16112a;padding:24px}
+#rotate b{font-size:22px}
+@media (orientation:portrait) and (max-width:900px){#rotate.on{display:grid}}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="unity-canvas" tabindex="-1"></canvas></div>
+<div id="load">
+  <h1>Chroma Guard</h1>
+  <div id="bar"><div id="fill"></div></div>
+  <div id="msg">Loading the courtyard...</div>
+  <div id="help">Computer: WASD move, Space attack (press three times for the BIG hit), K slam, Shift roll, E overflow, hold Q for your shield, T swap weapon, B upgrades, M sound.<br>Phone: thumb on the left to move, buttons on the right.</div>
+</div>
+<button id="fs" type="button">Full screen</button>
+<div id="found" role="status"><span>Your saved game just turned up. Load it to keep your progress. This session is not being saved.</span><button id="foundgo" type="button">Load it</button></div>
+<div id="rotate"><b>Turn your phone sideways</b><span>Chroma Guard plays in landscape.</span></div>
+<script src="Build/WebGL.loader.js"></script>
+<script>
+{
+  const canvas = document.getElementById('unity-canvas');
+  const fill = document.getElementById('fill');
+  const msg = document.getElementById('msg');
+  const load = document.getElementById('load');
+  const fs = document.getElementById('fs');
+  const rotate = document.getElementById('rotate');
+  const touch = matchMedia('(pointer:coarse)').matches;
+  if (touch) rotate.classList.add('on');
+
+  // The host only serves known file types, so the game data ships as gzipped base64 text.
+  // This turns it back into raw bytes before Unity reads it.
+  const realFetch = window.fetch.bind(window);
+  // On a normal web host the data ships as one gzip file, unpacked as it streams in (light on phones).
+  const GZ_DATA = true;
+  window.fetch = (url, opts) => {
+    const u = typeof url === 'string' ? url : (url && url.url) || '';
+    if (!u.endsWith('WebGL.data.txt')) return realFetch(url, opts);
+    if (GZ_DATA) return realFetch(u.replace('WebGL.data.txt', 'WebGL.data.gz')).then(r => {
+      if (!r.ok) throw new Error('the game data did not load');
+      return new Response(r.body.pipeThrough(new DecompressionStream('gzip')), { status: 200, headers: { 'Content-Type': 'application/octet-stream' } });
+    });
+    // It comes in two halves (each a whole number of base64 groups), to stay under the host's size limit per file.
+    const half = n => realFetch(u.replace('WebGL.data.txt', 'WebGL.data.' + n + '.txt')).then(r => { if (!r.ok) throw new Error('part ' + n + ' did not load'); return r.text(); });
+    return Promise.all([half(1), half(2)]).then(parts => {
+      const bins = parts.map(t => atob(t.trim()));
+      const bytes = new Uint8Array(bins[0].length + bins[1].length);
+      let at = 0;
+      for (const bin of bins) for (let i = 0; i < bin.length; i++) bytes[at++] = bin.charCodeAt(i);
+      const gz = bytes.length > 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+      const raw = gz ? new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer() : Promise.resolve(bytes.buffer);
+      return raw.then(buf => new Response(buf, { status: 200, headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(buf.byteLength) } }));
+    });
+  };
+
+  const config = {
+    dataUrl: 'Build/WebGL.data.txt',
+    frameworkUrl: 'Build/WebGL.framework.js',
+    codeUrl: 'Build/WebGL.wasm',
+    streamingAssetsUrl: 'StreamingAssets',
+    companyName: 'ChromaGuard',
+    productName: 'Chroma Guard',
+    productVersion: '0.9',
+    devicePixelRatio: Math.min(window.devicePixelRatio || 1, 2),
+    matchWebGLToCanvasSize: true,
+    showBanner: (text, type) => { if (type === 'error') { msg.textContent = text; load.style.display = 'grid'; } }
+  };
+
+  // Saving. The game hands over one line of text. It is kept in this browser, and also in the player's own
+  // private corner of the page's database, so it follows them to another device. "stamp" counts saves: higher is newer.
+  const KEY = 'chroma-guard-save2';
+  const stampOf = s => { try { return JSON.parse(s).stamp || 0; } catch (e) { return -1; } };
+  const newer = (a, b) => stampOf(a) >= stampOf(b) ? a : b;
+  let local = '';
+  try { local = localStorage.getItem(KEY) || ''; } catch (e) {}
+  let latest = local, started = false, doc = null, cloudReady = false, busy = false, sent = '', held = false;
+
+  async function push() {
+    // never write before the first real answer, and one write at a time
+    if (!doc || !cloudReady || busy || held || !latest || latest === sent) return;
+    busy = true;
+    const now = latest;
+    try { await doc.set({ save: now }); sent = now; } catch (e) { await new Promise(r => setTimeout(r, 15000)); }
+    busy = false;
+    if (latest !== sent) setTimeout(push, 4000);
+  }
+  window.cgSave = json => {
+    latest = json;
+    if (!held) try { localStorage.setItem(KEY, json); } catch (e) {}
+    push();
+  };
+  const cloud = (async () => {
+    if (!window.claude || !claude.use) return;
+    const [db, user] = await Promise.all([claude.use('db'), claude.use('user')]);
+    if (!db || !user) return;
+    const id = await user.id();
+    if (!id) return;
+    doc = db.doc('data/users/' + id + '/save');
+    const snap = await new Promise((ok, no) => {
+      let stop = null, done = false;
+      stop = doc.onSnapshot(s => {
+        if (done || (s.metadata && s.metadata.fromCache)) return;
+        done = true; if (stop) stop(); ok(s);
+      }, no);
+      if (done && stop) stop();
+    });
+    const saved = (snap.exists && snap.data().save) || '';
+    sent = saved;
+    if (!started) latest = newer(latest, saved);
+    else if (stampOf(saved) > stampOf(latest)) {
+      // it answered after the game began: keep both until the player chooses
+      held = true;
+      const box = document.getElementById('found');
+      box.style.display = 'flex';
+      document.getElementById('foundgo').addEventListener('click', () => {
+        try { localStorage.setItem(KEY, saved); } catch (e) {}
+        location.reload();
+      });
+    }
+    cloudReady = true;
+    push();
+  })().catch(() => {});
+
+  const wait = new Promise(r => setTimeout(r, 6000));
+  Promise.race([cloud, wait]).then(() => {
+    window.cgSaved = latest;
+    started = true;
+    return createUnityInstance(canvas, config, p => {
+    fill.style.width = Math.round(p * 100) + '%';
+    msg.textContent = p < 0.9 ? 'Loading the courtyard... ' + Math.round(p * 100) + '%' : 'Mixing the paint...';
+    });
+  }).then(unity => {
+    load.style.display = 'none';
+    if (!touch) {
+      fs.style.display = 'block';
+      fs.addEventListener('click', () => { try { unity.SetFullscreen(1); } catch (e) {} });
+    } else {
+      // Phones: the first tap asks for full screen (Android allows it; iPhones keep the browser bar, which is fine)
+      const goFull = () => {
+        const el = document.documentElement, req = el.requestFullscreen || el.webkitRequestFullscreen;
+        if (req && !document.fullscreenElement) try {
+          const p = req.call(el);
+          if (p && p.then) p.then(() => { try { screen.orientation.lock('landscape').catch(() => {}); } catch (e) {} }).catch(() => {});
+        } catch (e) {}
+      };
+      window.addEventListener('touchend', goFull, { once: true, passive: true });
+    }
+    canvas.focus();
+  }).catch(err => {
+    msg.textContent = 'The game could not start here: ' + err;
+  });
+}
+</script>
+</body>
+</html>
