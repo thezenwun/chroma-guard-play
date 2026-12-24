@@ -56,6 +56,25 @@ canvas{width:100%;height:100%;display:block;background:#16112a}
   // The host only serves known file types, so the game data ships as gzipped base64 text.
   // This turns it back into raw bytes before Unity reads it.
   const realFetch = window.fetch.bind(window);
+  // The big data download is counted here, so the loading bar follows the real bytes instead of jumping to 90%.
+  let dataGot = 0, dataTotal = 0, lastP = 0;
+  const showBar = () => {
+    const d = dataTotal ? Math.min(1, dataGot / dataTotal) : 1;
+    const shown = dataTotal ? Math.min(lastP, 0.04 + 0.86 * d) : lastP;
+    fill.style.width = Math.round(shown * 100) + '%';
+    msg.textContent = shown < 0.9
+      ? 'Loading the courtyard... ' + Math.round(shown * 100) + '%' + (dataTotal && d < 1 ? '  (' + Math.round(dataGot / 1e6) + ' of ' + Math.round(dataTotal / 1e6) + ' MB)' : '')
+      : 'Mixing the paint...';
+  };
+  const counted = r => {
+    dataTotal += +r.headers.get('Content-Length') || 0;
+    const reader = r.body.getReader();
+    return new ReadableStream({ async pull(c) {
+      const { done, value } = await reader.read();
+      if (done) { c.close(); return; }
+      dataGot += value.length; showBar(); c.enqueue(value);
+    } });
+  };
   // On a normal web host the data ships as one gzip file, unpacked as it streams in (light on phones).
   const GZ_DATA = true;
   window.fetch = (url, opts) => {
@@ -63,10 +82,10 @@ canvas{width:100%;height:100%;display:block;background:#16112a}
     if (!u.endsWith('WebGL.data.txt')) return realFetch(url, opts);
     if (GZ_DATA) return realFetch(u.replace('WebGL.data.txt', 'WebGL.data.gz')).then(r => {
       if (!r.ok) throw new Error('the game data did not load');
-      return new Response(r.body.pipeThrough(new DecompressionStream('gzip')), { status: 200, headers: { 'Content-Type': 'application/octet-stream' } });
+      return new Response(counted(r).pipeThrough(new DecompressionStream('gzip')), { status: 200, headers: { 'Content-Type': 'application/octet-stream' } });
     });
     // It comes in two halves (each a whole number of base64 groups), to stay under the host's size limit per file.
-    const half = n => realFetch(u.replace('WebGL.data.txt', 'WebGL.data.' + n + '.txt')).then(r => { if (!r.ok) throw new Error('part ' + n + ' did not load'); return r.text(); });
+    const half = n => realFetch(u.replace('WebGL.data.txt', 'WebGL.data.' + n + '.txt')).then(r => { if (!r.ok) throw new Error('part ' + n + ' did not load'); return new Response(counted(r)).text(); });
     return Promise.all([half(1), half(2)]).then(parts => {
       const bins = parts.map(t => atob(t.trim()));
       const bytes = new Uint8Array(bins[0].length + bins[1].length);
@@ -151,8 +170,7 @@ canvas{width:100%;height:100%;display:block;background:#16112a}
     window.cgSaved = latest;
     started = true;
     return createUnityInstance(canvas, config, p => {
-    fill.style.width = Math.round(p * 100) + '%';
-    msg.textContent = p < 0.9 ? 'Loading the courtyard... ' + Math.round(p * 100) + '%' : 'Mixing the paint...';
+    lastP = p; showBar();
     });
   }).then(unity => {
     load.style.display = 'none';
